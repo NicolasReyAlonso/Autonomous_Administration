@@ -37,7 +37,7 @@ def _peso_ple(ruta_modelo: str) -> torch.Tensor:
     raise RuntimeError(f"No encuentro embed_tokens_per_layer en {carpeta}")
 
 
-TROZO_MLP = 2048  # fichas por trozo en el MLP al entrenar
+TROZO_MLP = 1024  # fichas por trozo en el MLP al entrenar
 BLOQUE_ATENCION = 512  # consultas por bloque en la atención de ventana deslizante
 
 
@@ -71,13 +71,91 @@ def atencion_local(sdpa_original):
                 qi = torch.arange(s, e, device=query.device)[:, None]
                 kj = torch.arange(ks, e, device=query.device)[None, :]
                 mascara = (kj <= qi) & (kj > qi - sliding_window)  # como sliding_window_overlay de transformers
-                partes.append(F.scaled_dot_product_attention(query[:, :, s:e], key[:, :, ks:e], value[:, :, ks:e],
-                                                             attn_mask=mascara, scale=scaling))
+                k, v = key[:, :, ks:e], value[:, :, ks:e]
+                # Claves rellenadas (y enmascaradas) hasta un múltiplo de 64: el kernel eficiente con
+                # longitudes irregulares (1.023) es sospechoso del «illegal memory access» del 28-11
+                if relleno := (-k.shape[2]) % 64:
+                    k, v = F.pad(k, (0, 0, 0, relleno)), F.pad(v, (0, 0, 0, relleno))
+                    mascara = F.pad(mascara, (0, relleno), value=False)
+                partes.append(F.scaled_dot_product_attention(query[:, :, s:e], k, v, attn_mask=mascara, scale=scaling))
             salida = torch.cat(partes, dim=2)
         return salida.transpose(1, 2).contiguous(), None
 
     sdpa._local = True
     return sdpa
+
+
+def embedding_en_cpu(model) -> torch.Tensor:
+    """Para entrenar: la tabla de embeddings (compartida con lm_head: 262.144 × 2.560, 1,25 GB en
+    bf16) sale de la GPU a la RAM fijada. La búsqueda de la entrada se hace en la CPU y la pérdida
+    usa la tabla por bloques (EntropiaPorBloques). Devuelve la tabla en la CPU."""
+    import torch.nn.functional as F
+    texto = model.get_base_model().model if hasattr(model, "get_base_model") else model.model
+    emb = texto.embed_tokens
+    peso = emb.weight.data.to("cpu").pin_memory()
+    escala = emb.embed_scale.to(emb.weight.dtype).cpu()  # igual que Gemma4TextScaledWordEmbedding
+
+    class EmbeddingEnCPU(torch.nn.Module):
+        def forward(self, input_ids):
+            with torch.no_grad():
+                x = F.embedding(input_ids.to("cpu"), peso) * escala
+            # requires_grad como hace enable_input_require_grads: lo necesita el recálculo con reentrada
+            return x.to(input_ids.device).requires_grad_(True)
+
+    texto.embed_tokens = EmbeddingEnCPU()
+    emb.weight.data = torch.empty(0, dtype=peso.dtype, device=emb.weight.device)  # libera la GPU (y lm_head)
+    torch.cuda.empty_cache()
+    return peso
+
+
+class EntropiaPorBloques(torch.autograd.Function):
+    """Suma de la entropía cruzada de lm_head(h) con softcapping, pasando la tabla de lm_head desde
+    la RAM por bloques de vocabulario: ni la tabla (1,25 GB) ni los logits (fichas × 262.144)
+    están enteros en la GPU. Hacia delante, log-sum-exp en línea; hacia atrás, el softmax por
+    bloques con la derivada del softcapping. Mismos números que lm_head + cross_entropy."""
+
+    @staticmethod
+    def forward(ctx, h, y, peso, cap, bloque):
+        T, V = h.shape[0], peso.shape[0]
+        m = torch.full((T,), float("-inf"), device=h.device)
+        s = torch.zeros(T, device=h.device)
+        z_obj = torch.zeros(T, device=h.device)
+        for i in range(0, V, bloque):
+            w = peso[i:i + bloque].to(h.device, non_blocking=True)
+            z = (h.to(w.dtype) @ w.T).float()
+            if cap:
+                z = torch.tanh(z / cap) * cap
+            m_nuevo = torch.maximum(m, z.max(dim=1).values)
+            s = s * torch.exp(m - m_nuevo) + torch.exp(z - m_nuevo[:, None]).sum(dim=1)
+            m = m_nuevo
+            dentro = (y >= i) & (y < i + w.shape[0])
+            z_obj[dentro] = z[dentro, y[dentro] - i]
+        lse = m + torch.log(s)
+        ctx.save_for_backward(h, y, lse)
+        ctx.peso, ctx.cap, ctx.bloque = peso, cap, bloque
+        return (lse - z_obj).sum()
+
+    @staticmethod
+    def backward(ctx, g):
+        h, y, lse = ctx.saved_tensors
+        peso, cap, bloque = ctx.peso, ctx.cap, ctx.bloque
+        dh = torch.zeros(h.shape, device=h.device)
+        filas = torch.arange(h.shape[0], device=h.device)
+        for i in range(0, peso.shape[0], bloque):
+            w = peso[i:i + bloque].to(h.device, non_blocking=True)
+            bruto = (h.to(w.dtype) @ w.T).float()
+            if cap:
+                t = torch.tanh(bruto / cap)
+                z = t * cap
+            else:
+                z = bruto
+            p = torch.exp(z - lse[:, None])
+            dentro = (y >= i) & (y < i + w.shape[0])
+            p[filas[dentro], y[dentro] - i] -= 1.0
+            if cap:
+                p = p * (1.0 - t * t)
+            dh += (p.to(w.dtype) @ w).float()
+        return (dh * g).to(h.dtype), None, None, None, None
 
 
 def ahorrar_memoria(model) -> None:
@@ -169,6 +247,7 @@ def cargar_gemma(modelo: str = MODELO_POR_DEFECTO, adaptador: str | Path | None 
         model = get_peft_model(model, LoraConfig(r=rango, lora_alpha=alfa, lora_dropout=dropout, bias="none",
                                                  task_type="CAUSAL_LM", target_modules=destinos))
         ahorrar_memoria(model)
+        model._lm_head_cpu = embedding_en_cpu(model)  # la usa la pérdida de scripts/entrenar_lora.py
     elif adaptador:
         model = PeftModel.from_pretrained(model, str(adaptador))
         model.eval()

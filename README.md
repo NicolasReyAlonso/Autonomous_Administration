@@ -111,6 +111,36 @@ incumplido y el formato del documento; con `--juez MODELO`, un modelo compara ad
 gold la norma, la motivación, el órgano y el recurso. Los resultados quedan en
 `outputs/instancias/`.
 
+### 9. Entrenar el LoRA (Gemma 4 E4B, QLoRA)
+
+Los 21 casos de `data/instancias/` son el conjunto de prueba; para entrenar se generan casos
+sintéticos con las reglas de cada norma (paquete `generador/`) y se convierten en ejemplos con
+el mismo prompt que usa el resolutor:
+
+```bash
+python scripts/generar_instancias.py          # 640 casos (semilla fija) -> data/sinteticas/instancias.jsonl
+python scripts/preparar_entrenamiento.py      # búsqueda + prompt + gold -> entrenamiento.jsonl / validacion.jsonl
+python scripts/entrenar_lora.py --prueba      # 2 pasos: memoria y tiempo
+python scripts/entrenar_lora.py               # 1 época, 576 ejemplos: ~5 h en la RTX 5060
+python scripts/evaluar_instancias.py --local google/gemma-4-E4B-it --adaptador outputs/adapters/resolver-e4b
+python scripts/evaluar_instancias.py --sin-pensar                     # base para comparar (LM Studio, mismo prompt)
+```
+
+La comparación con el modelo base se hace en LM Studio con `--sin-pensar`: `--local` no fuerza el
+esquema JSON y E4B sin adaptador escribe la resolución en texto libre, que no se puede evaluar.
+
+Antes de entrenar hay que **descargar el modelo de LM Studio** (la GPU tiene que estar libre).
+Cada ejemplo ocupa ~14.000 fichas (12.600 de prompt y 1.600 de respuesta); para que quepa en
+8 GB, `rag/local.py` y `scripts/entrenar_lora.py`: cuantizan a 4 bits (NF4) y dejan en la RAM
+los embeddings por capa (5,6 GB en E4B) y la tabla de embeddings / `lm_head` (1,25 GB; la
+pérdida la recorre por bloques de vocabulario y solo sobre la respuesta); recalculan las
+activaciones por capa, con las entradas de cada capa en la RAM durante el paso hacia delante
+(`save_on_cpu`); procesan el MLP por trozos; y usan atención local por bloques en las capas de
+ventana deslizante (misma pérdida, la mitad de tiempo). Con el ejemplo más largo (15.600
+fichas) el pico es de 5,7 GB y cada ejemplo tarda ~36 s. **No** usar `save_on_cpu` también en
+el paso hacia atrás: da gradientes NaN tras el primer paso del optimizador y, con ellos, el
+error «illegal memory access». E2B (`--modelo google/gemma-4-E2B-it`) cabe con más holgura.
+
 ## Estructura
 
 | Ruta | Qué es |
@@ -127,7 +157,12 @@ gold la norma, la motivación, el órgano y el recurso. Los resultados quedan en
 | `rag/responder.py` | RAG completo: busca los artículos y Gemma 4 redacta la respuesta con citas |
 | `rag/resolver.py` | Resolución de instancias: búsqueda por documentos con la fecha de presentación + Gemma 4 redacta la resolución (JSON con el esquema del gold) |
 | `scripts/resolver_instancia.py` | Resuelve una o varias instancias desde la terminal y compara con su gold |
-| `scripts/evaluar_instancias.py` | Mide el resolutor con todas las instancias (decisión, pares, formato; juez opcional) |
+| `scripts/evaluar_instancias.py` | Mide el resolutor con todas las instancias (decisión, pares, formato; juez opcional; `--local` con transformers) |
+| `generador/` | Generador de instancias sintéticas con su gold, un módulo por trámite |
+| `scripts/generar_instancias.py` | Genera y valida los casos sintéticos (`data/sinteticas/`, no va a git) |
+| `scripts/preparar_entrenamiento.py` | Convierte los casos en ejemplos de entrenamiento con el prompt del resolutor |
+| `scripts/entrenar_lora.py` | Entrena el adaptador LoRA (QLoRA 4 bits) en 8 GB |
+| `rag/local.py` | Gemma 4 en local con transformers (4 bits, PLE en la CPU), con o sin adaptador |
 | `data/manifests/` | Metadatos de cada documento descargado |
 | `data/overrides.json` | Correcciones manuales de vigencia: normas derogadas que la web no marca y fechas desde/hasta las que se aplica cada una |
 | `data/eval/preguntas.jsonl` | Banco de preguntas con su artículo correcto (y `fecha` si la respuesta depende de ella; si no, la del banco, 2026-11-27) |

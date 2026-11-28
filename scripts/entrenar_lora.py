@@ -8,10 +8,12 @@ Memoria (RTX 5060, 8 GB), ver rag/local.py para la carga:
   - la pérdida se calcula solo sobre la respuesta, por trozos y con recálculo: los logits de las
     ~14.000 posiciones (262.144 de vocabulario) no caben;
   - recálculo de activaciones por capa (gradient checkpointing) y las entradas de cada capa,
-    guardadas en la RAM (save_on_cpu);
+    guardadas en la RAM durante el paso hacia delante (save_on_cpu; en el paso hacia atrás da NaN);
+  - la tabla de embeddings / lm_head (1,25 GB) en la RAM: la pérdida la recorre por bloques;
   - solo el LoRA (fp32) es entrenable; el modelo base queda congelado en 4 bits / bf16.
 
-Uso (desde la raíz del proyecto, con el venv activado y LM Studio sin modelos cargados):
+Uso (desde la raíz del proyecto, con el venv activado y LM Studio sin modelos cargados; con E4B,
+~48 s por ejemplo en la RTX 5060: una época de 576 ejemplos, ~8 h):
     python scripts/entrenar_lora.py --prueba                 # 2 pasos: memoria y tiempo por ejemplo
     python scripts/entrenar_lora.py                          # 1 época (~576 ejemplos)
     python scripts/entrenar_lora.py --modelo google/gemma-4-E2B-it --salida outputs/adapters/resolver-e2b
@@ -24,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -37,7 +40,9 @@ from torch.utils.checkpoint import checkpoint
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rag.busqueda import RAIZ  # noqa: E402
-from rag.local import MODELO_POR_DEFECTO, cargar_gemma  # noqa: E402
+from rag.local import MODELO_POR_DEFECTO, EntropiaPorBloques, cargar_gemma  # noqa: E402
+
+BLOQUE_VOCABULARIO = 8192  # filas de lm_head por bloque en la pérdida (bloque × fichas de respuesta en fp32)
 
 DATOS = RAIZ / "data" / "sinteticas"
 
@@ -59,6 +64,9 @@ def perdida(model, ids: torch.Tensor, n_resp: int, trozo: int) -> torch.Tensor:
     h = h[:, -(n_resp + 1):-1, :]            # la posición t predice la ficha t + 1
     objetivo = ids[:, -n_resp:]
     cap = causal.config.final_logit_softcapping
+    peso = getattr(model, "_lm_head_cpu", None)
+    if peso is not None:  # tabla de lm_head en la RAM (rag/local.py, embedding_en_cpu)
+        return EntropiaPorBloques.apply(h[0], objetivo[0], peso, cap, BLOQUE_VOCABULARIO) / n_resp
 
     def trozo_ce(hh, yy):
         logits = causal.lm_head(hh).float()
@@ -72,7 +80,7 @@ def perdida(model, ids: torch.Tensor, n_resp: int, trozo: int) -> torch.Tensor:
     return total / n_resp
 
 
-def paso(model, ids, n_resp, trozo, entrenar: bool) -> float:
+def paso(model, ids, n_resp, trozo, entrenar: bool, descargar_recalculo: bool = False) -> float:
     ids = torch.tensor([ids], device=0)
     # autocast: el LoRA guarda sus pesos en fp32 (para el optimizador) pero calcula en bf16; si no,
     # su rama pasa a fp32 la capa intermedia del MLP (14.000 × 10.240) y no cabe
@@ -85,7 +93,14 @@ def paso(model, ids, n_resp, trozo, entrenar: bool) -> float:
             with torch.no_grad():
                 loss = perdida(model, ids, n_resp, trozo)
         if entrenar:  # dentro de sdpa_kernel: el recálculo de cada capa vuelve a llamar a la atención
-            loss.backward()
+            if descargar_recalculo:
+                # NO USAR: save_on_cpu durante el paso hacia atrás (lo que guarda el recálculo de cada
+                # capa, a la RAM) da gradientes NaN y, con ellos, «illegal memory access» (28-11-2026).
+                # Con la tabla de embeddings en la CPU ya no hace falta para que quepa E4B.
+                with torch.autograd.graph.save_on_cpu(pin_memory=True):
+                    loss.backward()
+            else:
+                loss.backward()
     return float(loss)
 
 
@@ -105,6 +120,7 @@ def main() -> None:
     ap.add_argument("--max-ejemplos", type=int, help="usar solo los primeros N ejemplos de entrenamiento")
     ap.add_argument("--n-validacion", type=int, default=16, help="ejemplos de validación que se evalúan")
     ap.add_argument("--validar-cada", type=int, default=24, help="pasos del optimizador entre validaciones")
+    ap.add_argument("--guardar-cada", type=int, default=6, help="pasos del optimizador entre guardados del adaptador")
     ap.add_argument("--semilla", type=int, default=2026)
     ap.add_argument("--prueba", action="store_true", help="2 ejemplos: mide memoria y tiempo y termina")
     args = ap.parse_args()
@@ -156,23 +172,41 @@ def main() -> None:
         return valor
 
     orden = [i % len(tokenizados) for i in range(math.ceil(len(tokenizados) * args.epocas))]
-    t, acumuladas = time.time(), []
+    t, acumuladas, descartados, saltados = time.time(), [], 0, 0
+    depurar = bool(os.environ.get("DEPURAR"))
     for k, i in enumerate(orden, 1):
-        acumuladas.append(paso(model, *tokenizados[i], args.trozo, entrenar=True))
-        if k % args.acumulacion == 0 or k == len(orden):
+        if depurar:
+            print(f"    ejemplo {k} ({entrenamiento[i]['id']}): {len(tokenizados[i][0])} fichas, "
+                  f"{tokenizados[i][1]} de respuesta", flush=True)
+        try:
+            acumuladas.append(paso(model, *tokenizados[i], args.trozo, entrenar=True))
+        except torch.OutOfMemoryError:
+            # Si otro programa ocupa la GPU: se descarta el grupo (sus gradientes quedan a medias) y se sigue
+            descartados += 1 + len(acumuladas)
+            acumuladas = []
+            opt.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            print(f"  sin memoria en el ejemplo {k} ({len(tokenizados[i][0])} fichas): se descarta su grupo", flush=True)
+        if (k % args.acumulacion == 0 or k == len(orden)) and acumuladas:
             for p in entrenables:
                 if p.grad is not None:
                     p.grad /= len(acumuladas)
-            torch.nn.utils.clip_grad_norm_(entrenables, 1.0)
-            opt.step()
+            norma = torch.nn.utils.clip_grad_norm_(entrenables, 1.0)
+            if torch.isfinite(norma):
+                opt.step()
+            else:  # un gradiente no finito estropearía los pesos para siempre: se salta el paso
+                saltados += 1
+                print(f"  gradiente no finito en el paso {math.ceil(k / args.acumulacion)}: se salta", flush=True)
             sched.step()
             opt.zero_grad(set_to_none=True)
             s = math.ceil(k / args.acumulacion)
             fila = {"paso": s, "ejemplos": k, "perdida": round(sum(acumuladas) / len(acumuladas), 4),
                     "lr": sched.get_last_lr()[0], "segundos": round(time.time() - t, 1),
-                    "gpu_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2)}
+                    "gpu_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2), "descartados": descartados,
+                    "pasos_saltados": saltados, "norma_gradiente": round(float(norma), 4)}
             if s % args.validar_cada == 0 or k == len(orden):
                 fila["validacion"] = round(validar(), 4)
+            if s % args.guardar_cada == 0 or "validacion" in fila:
                 model.save_pretrained(args.salida)
             registro.write(json.dumps(fila) + "\n")
             registro.flush()
